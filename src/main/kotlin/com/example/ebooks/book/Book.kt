@@ -11,4 +11,6 @@ class Book(
     val author: String,
     val language: String,
     val description: String? = null,
+    @Column(name = "epub_url") val epubUrl: String? = null,
+    @Column(name = "cover_url") val coverUrl: String? = null,
 )

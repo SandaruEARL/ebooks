@@ -9,15 +9,18 @@ import org.springframework.web.server.ResponseStatusException
 
 data class BookResponse(
     val id: Long, val title: String, val author: String,
-    val language: String, val description: String?
+    val language: String, val description: String?,
+    val coverUrl: String?
 )
+
+data class DownloadResponse(val url: String)
 
 data class BookPage(
     val items: List<BookResponse>, val page: Int,
     val size: Int, val totalItems: Long
 )
 
-private fun Book.toResponse() = BookResponse(id, title, author, language, description)
+private fun Book.toResponse() = BookResponse(id, title, author, language, description, coverUrl)
 
 @RestController
 @RequestMapping("/api/v1/books")
@@ -43,4 +46,9 @@ class BookController(private val books: BookRepository) {
     fun get(@PathVariable id: Long): BookResponse =
         books.findByIdOrNull(id)?.toResponse()
             ?: throw ResponseStatusException(HttpStatus.NOT_FOUND, "Book not found")
+
+    @GetMapping("/{id}/download")
+    fun download(@PathVariable id: Long): DownloadResponse =
+        books.findByIdOrNull(id)?.epubUrl?.let { DownloadResponse(it) }
+            ?: throw ResponseStatusException(HttpStatus.NOT_FOUND, "Download not available")
 }

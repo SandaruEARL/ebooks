@@ -29,6 +29,7 @@ class SecurityConfig(@Value("\${app.jwt.secret}") secret: String) {
             authorizeHttpRequests {
                 authorize("/error", permitAll)
                 authorize(HttpMethod.POST, "/api/v1/auth/**", permitAll)
+                authorize(HttpMethod.GET, "/api/v1/books/*/download", authenticated)
                 authorize(HttpMethod.GET, "/api/v1/books/**", permitAll)
                 authorize(anyRequest, authenticated)
             }
