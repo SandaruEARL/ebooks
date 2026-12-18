@@ -1,19 +1,17 @@
-// Imports public domain book details from Gutendex into the books table.
+// Imports public domain book details from the Project Gutenberg catalog CSV into the books table.
 package main
 
 import (
 	"context"
-	"crypto/sha1"
-	"encoding/json"
+	"encoding/csv"
 	"flag"
 	"fmt"
 	"io"
 	"log"
-	"math/rand"
 	"net/http"
-	neturl "net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -21,21 +19,10 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-type page struct {
-	Next    string `json:"next"`
-	Results []book `json:"results"`
-}
-
-type book struct {
-	ID      int64  `json:"id"`
-	Title   string `json:"title"`
-	Authors []struct {
-		Name string `json:"name"`
-	} `json:"authors"`
-	Languages []string          `json:"languages"`
-	Summaries []string          `json:"summaries"`
-	Formats   map[string]string `json:"formats"`
-}
+const (
+	catalogURL  = "https://www.gutenberg.org/cache/epub/feeds/pg_catalog.csv"
+	catalogFile = ".cache/pg_catalog.csv"
+)
 
 const upsert = `
 INSERT INTO books (gutenberg_id, title, author, language, description, epub_url, cover_url, category)
@@ -47,7 +34,7 @@ ON CONFLICT (gutenberg_id) DO UPDATE SET
   category = COALESCE(books.category, EXCLUDED.category)`
 
 // categories maps the category name stored in the DB to the Gutenberg
-// subject / bookshelf phrases that are searched for it. Edit freely.
+// subject / bookshelf phrases matched for it. Edit freely.
 var categories = []struct {
 	name   string
 	topics []string
@@ -65,15 +52,18 @@ var categories = []struct {
 	{"books", []string{"books and reading"}},
 }
 
-const (
-	cacheDir    = ".cache"
-	maxAttempts = 8
-)
+type row struct {
+	id          int64
+	title       string
+	authors     string
+	subjects    string
+	bookshelves string
+}
 
 func main() {
 	limit := flag.Int("limit", 40, "maximum number of books to import per category")
 	only := flag.String("category", "", "import only this category (default: all)")
-	fresh := flag.Bool("fresh", false, "ignore the on-disk page cache")
+	fresh := flag.Bool("fresh", false, "re-download the catalog CSV")
 	flag.Parse()
 
 	dsn := os.Getenv("DATABASE_URL")
@@ -88,20 +78,43 @@ func main() {
 	}
 	defer db.Close(ctx)
 
-	client := &http.Client{Timeout: 60 * time.Second}
-	found := false
+	if err := ensureCatalog(*fresh); err != nil {
+		log.Fatalf("catalog: %v", err)
+	}
+	rows, err := loadCatalog(catalogFile)
+	if err != nil {
+		log.Fatalf("read catalog: %v", err)
+	}
+	log.Printf("catalog: %d English text books", len(rows))
 
+	found := false
 	for _, c := range categories {
 		if *only != "" && c.name != *only {
 			continue
 		}
 		found = true
+
+		var res []*regexp.Regexp
+		for _, t := range c.topics {
+			res = append(res, regexp.MustCompile(`(?i)\b`+regexp.QuoteMeta(t)+`\b`))
+		}
+
 		saved := 0
-		for _, topic := range c.topics {
+		for _, r := range rows {
 			if saved >= *limit {
 				break
 			}
-			saved += importTopic(ctx, db, client, c.name, topic, *limit-saved, *fresh)
+			if !matches(res, r) {
+				continue
+			}
+			_, err := db.Exec(ctx, upsert, r.id, r.title, author(r.authors), "en", "",
+				fmt.Sprintf("https://www.gutenberg.org/cache/epub/%d/pg%d.epub", r.id, r.id),
+				fmt.Sprintf("https://www.gutenberg.org/cache/epub/%d/pg%d.cover.medium.jpg", r.id, r.id),
+				c.name)
+			if err != nil {
+				log.Fatalf("save book %d: %v", r.id, err)
+			}
+			saved++
 		}
 		log.Printf("category %q: saved %d books", c.name, saved)
 	}
@@ -110,114 +123,119 @@ func main() {
 	}
 }
 
-// importTopic saves up to remaining books for one search phrase and returns how many it saved.
-func importTopic(ctx context.Context, db *pgx.Conn, client *http.Client, category, topic string, remaining int, fresh bool) int {
-	next := "https://gutendex.com/books/?languages=en&copyright=false&topic=" + neturl.QueryEscape(topic)
-	saved := 0
-
-	for pages := 0; next != "" && saved < remaining && pages < 10; pages++ {
-		p, cached, err := fetchWithRetry(ctx, client, next, fresh)
-		if err != nil {
-			log.Printf("fetch topic %q: %v (skipping)", topic, err)
-			break
-		}
-		for _, b := range p.Results {
-			if saved >= remaining {
-				break
-			}
-			epub := b.Formats["application/epub+zip"]
-			if epub == "" || len(b.Languages) == 0 {
-				continue
-			}
-			_, err := db.Exec(ctx, upsert, b.ID, b.Title, author(b), b.Languages[0],
-				strings.Join(b.Summaries, "\n"), epub, b.Formats["image/jpeg"], category)
-			if err != nil {
-				log.Fatalf("save book %d: %v", b.ID, err)
-			}
-			saved++
-		}
-		log.Printf("%s / %s: %d saved", category, topic, saved)
-		next = p.Next
-		if !cached {
-			time.Sleep(2 * time.Second) // be polite to the free service
+func matches(res []*regexp.Regexp, r row) bool {
+	for _, re := range res {
+		if re.MatchString(r.subjects) || re.MatchString(r.bookshelves) {
+			return true
 		}
 	}
-	return saved
+	return false
 }
 
-// fetchWithRetry returns the page, whether it came from the disk cache, and any error.
-// Retries 429/5xx/network errors with exponential backoff + jitter, honoring Retry-After.
-func fetchWithRetry(ctx context.Context, client *http.Client, url string, fresh bool) (page, bool, error) {
-	var p page
-	path := filepath.Join(cacheDir, fmt.Sprintf("%x.json", sha1.Sum([]byte(url))))
-
-	if !fresh {
-		if b, err := os.ReadFile(path); err == nil && json.Unmarshal(b, &p) == nil {
-			return p, true, nil
-		}
+func ensureCatalog(fresh bool) error {
+	if st, err := os.Stat(catalogFile); err == nil && !fresh && st.Size() > 0 {
+		return nil
 	}
-	_ = os.MkdirAll(cacheDir, 0o755)
+	_ = os.MkdirAll(filepath.Dir(catalogFile), 0o755)
+	log.Printf("downloading %s", catalogURL)
 
+	client := &http.Client{Timeout: 10 * time.Minute}
 	var lastErr error
-	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		wait := time.Duration(1<<attempt) * time.Second // 2s, 4s, 8s ...
-		if wait > 90*time.Second {
-			wait = 90 * time.Second
-		}
-		wait += time.Duration(rand.Intn(1000)) * time.Millisecond
-
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-		if err != nil {
-			return p, false, err
-		}
-		req.Header.Set("User-Agent", "earlix-ebook-importer/1.0")
-
-		res, err := client.Do(req)
-		if err != nil {
+	for attempt := 1; attempt <= 5; attempt++ {
+		res, err := client.Get(catalogURL)
+		if err == nil && res.StatusCode == http.StatusOK {
+			tmp := catalogFile + ".tmp"
+			f, ferr := os.Create(tmp)
+			if ferr != nil {
+				res.Body.Close()
+				return ferr
+			}
+			_, cerr := io.Copy(f, res.Body)
+			res.Body.Close()
+			f.Close()
+			if cerr == nil {
+				return os.Rename(tmp, catalogFile)
+			}
+			lastErr = cerr
+		} else if err != nil {
 			lastErr = err
 		} else {
-			body, rerr := io.ReadAll(res.Body)
 			res.Body.Close()
-			switch {
-			case rerr != nil:
-				lastErr = rerr
-			case res.StatusCode == http.StatusOK:
-				if err := json.Unmarshal(body, &p); err != nil {
-					return p, false, err
-				}
-				_ = os.WriteFile(path, body, 0o644)
-				return p, false, nil
-			case res.StatusCode == http.StatusTooManyRequests || res.StatusCode >= 500:
-				lastErr = fmt.Errorf("unexpected status %s", res.Status)
-				if s, e := strconv.Atoi(res.Header.Get("Retry-After")); e == nil {
-					wait = time.Duration(s) * time.Second
-				}
-			default:
-				return p, false, fmt.Errorf("unexpected status %s", res.Status) // other 4xx: don't retry
-			}
+			lastErr = fmt.Errorf("unexpected status %s", res.Status)
 		}
-
-		if attempt == maxAttempts {
-			break
-		}
-		log.Printf("attempt %d/%d failed: %v (retry in %s)", attempt, maxAttempts, lastErr, wait.Round(time.Second))
-		select {
-		case <-time.After(wait):
-		case <-ctx.Done():
-			return p, false, ctx.Err()
-		}
+		log.Printf("download attempt %d/5 failed: %v", attempt, lastErr)
+		time.Sleep(time.Duration(attempt) * 5 * time.Second)
 	}
-	return p, false, lastErr
+	return lastErr
 }
 
-// author turns "Austen, Jane" into "Jane Austen".
-func author(b book) string {
-	if len(b.Authors) == 0 {
+// loadCatalog returns English "Text" entries, in catalog order.
+func loadCatalog(path string) ([]row, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	r := csv.NewReader(f)
+	r.LazyQuotes = true
+	r.FieldsPerRecord = -1
+
+	head, err := r.Read()
+	if err != nil {
+		return nil, err
+	}
+	col := map[string]int{}
+	for i, h := range head {
+		col[strings.TrimSpace(strings.TrimPrefix(h, "\ufeff"))] = i
+	}
+	get := func(rec []string, name string) string {
+		if i, ok := col[name]; ok && i < len(rec) {
+			return rec[i]
+		}
+		return ""
+	}
+
+	var out []row
+	for {
+		rec, err := r.Read()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			continue
+		}
+		if get(rec, "Type") != "Text" || strings.TrimSpace(get(rec, "Language")) != "en" {
+			continue
+		}
+		id, err := strconv.ParseInt(strings.TrimSpace(get(rec, "Text#")), 10, 64)
+		if err != nil {
+			continue
+		}
+		title := strings.TrimSpace(strings.ReplaceAll(get(rec, "Title"), "\n", " "))
+		if title == "" {
+			continue
+		}
+		out = append(out, row{
+			id:          id,
+			title:       title,
+			authors:     get(rec, "Authors"),
+			subjects:    get(rec, "Subjects"),
+			bookshelves: get(rec, "Bookshelves"),
+		})
+	}
+	return out, nil
+}
+
+// author turns "Austen, Jane, 1775-1817; Other, Person" into "Jane Austen".
+func author(s string) string {
+	first := strings.TrimSpace(strings.Split(s, ";")[0])
+	if first == "" {
 		return "Unknown"
 	}
-	parts := strings.Split(b.Authors[0].Name, ", ")
-	if len(parts) == 2 {
-		return parts[1] + " " + parts[0]
+	parts := strings.Split(first, ", ")
+	if len(parts) >= 2 {
+		return strings.TrimSpace(parts[1]) + " " + strings.TrimSpace(parts[0])
 	}
-	return b.Authors[0].Name
+	return first
 }
