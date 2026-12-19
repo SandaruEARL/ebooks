@@ -231,7 +231,7 @@ Books are public-domain works sourced from Project Gutenberg. Public-domain stat
 
 ### Author
 
-Sandaru Lashan, [EarlixLabs](https://github.com/SandaruEARL)
+Sandaru Earl
 
 ## Grateful
 
